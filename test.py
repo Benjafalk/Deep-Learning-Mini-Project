@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
 import cv2
@@ -120,6 +121,31 @@ def save_confusion_matrix(y_true, y_pred, class_names, output_path: Path):
     plt.savefig(output_path, dpi=200)
     plt.close()
 
+#Changed prediction examples to be random instead of just the first 12
+def select_balanced_prediction_examples(samples, y_true, y_pred, class_names, max_images: int = 12):
+    selected = []
+    used = set()
+
+    for class_idx in range(len(class_names)):
+        for i in range(len(samples)):
+            if i in used:
+                continue
+            if y_true[i] == class_idx:
+                selected.append(i)
+                used.add(i)
+                break
+
+    wrong_examples = [i for i in range(len(samples)) if i not in used and y_true[i] != y_pred[i]]
+    correct_examples = [i for i in range(len(samples)) if i not in used and y_true[i] == y_pred[i]]
+
+    for idx in wrong_examples + correct_examples:
+        if len(selected) >= max_images:
+            break
+        selected.append(idx)
+        used.add(idx)
+
+    return selected[:max_images]
+
 #For each selected sample: 1: load the original image, 2: show it, 3: write true label and predicted label in the title
 def save_prediction_examples(
     samples,
@@ -129,23 +155,24 @@ def save_prediction_examples(
     output_path: Path,
     max_images: int = 12,
 ):
-    n = min(max_images, len(samples))
+    selected_indices = select_balanced_prediction_examples(samples, y_true, y_pred, class_names, max_images=max_images)
+    n = min(max_images, len(selected_indices))
     cols = 4
     rows = math.ceil(n / cols)
 
     plt.figure(figsize=(14, 3.5 * rows))
 
-    for i in range(n):
-        path = samples[i]["path"]
+    for plot_idx, sample_idx in enumerate(selected_indices):
+        path = samples[sample_idx]["path"]
         image = Image.open(path).convert("RGB")
 
-        plt.subplot(rows, cols, i + 1)
+        plt.subplot(rows, cols, plot_idx + 1)
         plt.imshow(image)
         plt.axis("off")
 
-        true_label = class_names[y_true[i]]
-        pred_label = class_names[y_pred[i]]
-        color = "green" if y_true[i] == y_pred[i] else "red" #green = correct, red = incorrect
+        true_label = class_names[y_true[sample_idx]]
+        pred_label = class_names[y_pred[sample_idx]]
+        color = "green" if y_true[sample_idx] == y_pred[sample_idx] else "red" #green = correct, red = incorrect
         plt.title(f"True: {true_label}\nPred: {pred_label}", color=color, fontsize=10)
 
     plt.tight_layout()
@@ -205,32 +232,59 @@ class GradCAM:
 def overlay_heatmap_on_image(pil_image: Image.Image, cam: np.ndarray):
     image = np.array(pil_image)
     heatmap = cv2.resize(cam, (image.shape[1], image.shape[0]))
-    heatmap = np.uint8(255 * heatmap)
+    heatmap = np.uint8(255 * cam) if cam.shape == image.shape[:2] else np.uint8(255 * heatmap)
     heatmap = cv2.applyColorMap(heatmap, cv2.COLORMAP_JET)
     heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
 
     overlay = cv2.addWeighted(image, 0.6, heatmap, 0.4, 0)
     return overlay
 
+#Changed the selection of gradcam
+def select_one_gradcam_example_per_class(samples, y_true, y_pred, class_names):
+    selected = []
+
+    for class_idx in range(len(class_names)):
+        chosen_idx = None
+
+        for i in range(len(samples)):
+            if y_true[i] == class_idx and y_pred[i] == class_idx:
+                chosen_idx = i
+                break
+
+        if chosen_idx is None:
+            for i in range(len(samples)):
+                if y_true[i] == class_idx:
+                    chosen_idx = i
+                    break
+
+        if chosen_idx is not None:
+            selected.append(chosen_idx)
+
+    return selected
+
 #saves the gradcam for a subset of samples
-def save_gradcam_examples(model, samples, class_names, transform, device, output_path: Path, max_images: int = 6):
+def save_gradcam_examples(model, samples, y_true, y_pred, class_names, transform, device, output_path: Path, max_images: int = 6):
     gradcam = GradCAM(model, model.layer4[-1].conv2)
 
-    n = min(max_images, len(samples))
+    selected_indices = select_one_gradcam_example_per_class(samples, y_true, y_pred, class_names)
+    if max_images is not None:
+        selected_indices = selected_indices[:max_images]
+
+    n = len(selected_indices)
     cols = 3
     rows = math.ceil(n / cols)
 
     plt.figure(figsize=(14, 4.5 * rows))
 
-    for i in range(n):
-        sample = samples[i]
+    for plot_idx, sample_idx in enumerate(selected_indices):
+        sample = samples[sample_idx]
         pil_image = Image.open(sample["path"]).convert("RGB")
         input_tensor = transform(pil_image).unsqueeze(0).to(device)
 
         cam, pred_idx = gradcam.generate(input_tensor)
         overlay = overlay_heatmap_on_image(pil_image, cam)
 
-        plt.subplot(rows, cols, i + 1)
+        plt.subplot(rows, cols, plot_idx + 1)
         plt.imshow(overlay)
         plt.axis("off")
         plt.title(
@@ -243,6 +297,87 @@ def save_gradcam_examples(model, samples, class_names, transform, device, output
     plt.close()
 
     gradcam.remove_hooks()
+
+#Unseen holdout set
+def evaluate_unseen_holdout(model, samples, transform, class_names, device, batch_size: int, num_workers: int):
+    if not samples:
+        return None
+
+    dataset = BiomeDataset(samples, transform=transform)
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+    model.eval()
+
+    all_preds = []
+    all_probs = []
+    all_paths = []
+
+    with torch.no_grad():
+        for images, _, paths in loader:
+            images = images.to(device)
+            outputs = model(images)
+            probs = torch.softmax(outputs, dim=1)
+            preds = outputs.argmax(dim=1)
+
+            all_preds.extend(preds.cpu().numpy().tolist())
+            all_probs.extend(probs.cpu().numpy().tolist())
+            all_paths.extend(list(paths))
+
+    max_confidences = [float(np.max(p)) for p in all_probs]
+    pred_names = [class_names[p] for p in all_preds]
+    distribution = dict(Counter(pred_names))
+
+    return {
+        "num_samples": len(samples),
+        "mean_max_confidence": float(np.mean(max_confidences)),
+        "median_max_confidence": float(np.median(max_confidences)),
+        "min_max_confidence": float(np.min(max_confidences)),
+        "max_max_confidence": float(np.max(max_confidences)),
+        "predicted_class_distribution": distribution,
+        "examples": [
+            {
+                "path": path,
+                "predicted_class": pred_name,
+                "confidence": conf,
+            }
+            for path, pred_name, conf in sorted(
+                zip(all_paths, pred_names, max_confidences),
+                key=lambda x: x[2],
+                reverse=True,
+            )[:20]
+        ],
+    }
+
+def save_badlands_prediction_examples(samples, predictions, class_names, output_path: Path, max_images: int = 8):
+    if not samples:
+        return
+
+    n = min(max_images, len(samples))
+    cols = 4
+    rows = math.ceil(n / cols)
+
+    plt.figure(figsize=(14, 3.5 * rows))
+
+    for i in range(n):
+        image = Image.open(samples[i]["path"]).convert("RGB")
+
+        plt.subplot(rows, cols, i + 1)
+        plt.imshow(image)
+        plt.axis("off")
+        plt.title(
+            f"Pred: {class_names[predictions[i]['pred_idx']]}\nConf: {predictions[i]['confidence']:.2f}",
+            fontsize=10,
+        )
+
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=200)
+    plt.close()
 
 #same as training script, but with change in loading checkpoint (learned weights) and manifest (exact test split and class names)
 def main():
@@ -266,6 +401,7 @@ def main():
 
     class_names = manifest["class_names"]
     test_samples = manifest["test_samples"]
+    unseen_holdout_samples = manifest.get("unseen_holdout_samples", [])
 
     transform = build_eval_transform()
     dataset = BiomeDataset(test_samples, transform=transform)
@@ -286,11 +422,11 @@ def main():
     y_true, y_pred, y_prob, all_paths = evaluate(model, loader, device)
 
     acc = accuracy_score(y_true, y_pred) #overall accuracy
-    report = classification_report(y_true, y_pred, target_names=class_names, output_dict=True)
+    report = classification_report(y_true, y_pred, target_names=class_names, output_dict=True, zero_division=0)
 
     save_confusion_matrix(y_true, y_pred, class_names, output_dir / "confusion_matrix.png")
     save_prediction_examples(test_samples, y_true, y_pred, class_names, output_dir / "prediction_examples.png")
-    save_gradcam_examples(model, test_samples, class_names, transform, device, output_dir / "gradcam_examples.png")
+    save_gradcam_examples(model, test_samples, y_true, y_pred, class_names, transform, device, output_dir / "gradcam_examples.png", max_images=len(class_names))
 
     results = {
         "checkpoint": str(checkpoint_path.resolve()),
@@ -298,6 +434,54 @@ def main():
         "accuracy": acc,
         "classification_report": report,
     }
+
+    #Added the holdout example
+    if unseen_holdout_samples:
+        unseen_dataset = BiomeDataset(unseen_holdout_samples, transform=transform)
+        unseen_loader = DataLoader(
+            unseen_dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=torch.cuda.is_available(),
+        )
+
+        unseen_targets, unseen_preds, unseen_probs, unseen_paths = evaluate(model, unseen_loader, device)
+        unseen_confidences = [float(np.max(p)) for p in unseen_probs]
+        unseen_distribution = dict(Counter([class_names[p] for p in unseen_preds]))
+
+        unseen_summary = {
+            "num_samples": len(unseen_holdout_samples),
+            "mean_max_confidence": float(np.mean(unseen_confidences)),
+            "median_max_confidence": float(np.median(unseen_confidences)),
+            "min_max_confidence": float(np.min(unseen_confidences)),
+            "max_max_confidence": float(np.max(unseen_confidences)),
+            "predicted_class_distribution": unseen_distribution,
+        }
+
+        results["unseen_holdout_badlands"] = unseen_summary
+
+        plt.figure(figsize=(8, 5))
+        plt.hist(unseen_confidences, bins=20, edgecolor="black")
+        plt.xlabel("Maximum softmax confidence")
+        plt.ylabel("Number of images")
+        plt.title("Badlands holdout confidence distribution")
+        plt.tight_layout()
+        plt.savefig(output_dir / "badlands_confidence_histogram.png", dpi=200)
+        plt.close()
+
+        badlands_preview = []
+        for path, pred_idx, probs in zip(unseen_paths, unseen_preds, unseen_probs):
+            badlands_preview.append(
+                {
+                    "path": path,
+                    "pred_idx": pred_idx,
+                    "confidence": float(np.max(probs)),
+                }
+            )
+
+        badlands_preview = sorted(badlands_preview, key=lambda x: x["confidence"], reverse=True)
+        save_badlands_prediction_examples(unseen_holdout_samples, badlands_preview, class_names, output_dir / "badlands_prediction_examples.png")
 
     with open(output_dir / "evaluation.json", "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)

@@ -7,7 +7,7 @@ from pathlib import Path
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import numpy as np
-from PIL import ImageFile
+from PIL import Image, ImageFile
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
 
@@ -42,6 +42,10 @@ CLASS_MAP = {
     "biome_35": "Savanna",
 }
 
+UNSEEN_HOLDOUT_MAP = {
+    "biome_37": "Badlands",
+}
+
 #Random initialization for reproducibility
 def set_seed(seed: int) -> None:
     random.seed(seed)
@@ -49,12 +53,15 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
+
 #Get images
 def gather_samples(data_dir: Path):
     class_names = [CLASS_MAP[k] for k in CLASS_MAP]
     class_to_idx = {name: i for i, name in enumerate(class_names)}
 
     samples = []
+    unseen_holdout_samples = []
+
     for folder_name, class_name in CLASS_MAP.items():
         folder = data_dir / folder_name
         if not folder.exists():
@@ -77,7 +84,27 @@ def gather_samples(data_dir: Path):
                 }
             )
 
-    return samples, class_names, class_to_idx
+    for folder_name, class_name in UNSEEN_HOLDOUT_MAP.items():
+        folder = data_dir / folder_name
+        if not folder.exists():
+            continue
+
+        image_paths = sorted(folder.glob("*.jpg"))
+        image_paths += sorted(folder.glob("*.jpeg"))
+        image_paths += sorted(folder.glob("*.png"))
+
+        for path in image_paths:
+            unseen_holdout_samples.append(
+                {
+                    "path": str(path.resolve()),
+                    "class_name": class_name,
+                    "label": -1,
+                    "source_folder": folder_name,
+                }
+            )
+
+    return samples, class_names, class_to_idx, unseen_holdout_samples
+
 
 #Split data into train, val, test
 def split_data(samples, test_size: float, val_size: float, seed: int):
@@ -102,11 +129,13 @@ def split_data(samples, test_size: float, val_size: float, seed: int):
 
     return train_samples, val_samples, test_samples
 
+
 #Main class for dataset
 class BiomeDataset(Dataset):
-    def __init__(self, samples, transform=None):
+    def __init__(self, samples, transform=None, return_paths: bool = False):
         self.samples = samples
         self.transform = transform
+        self.return_paths = return_paths
 
     def __len__(self):
         return len(self.samples)
@@ -114,18 +143,20 @@ class BiomeDataset(Dataset):
     #apply transforms to Images to Pillow format 
     def __getitem__(self, idx):
         sample = self.samples[idx]
-        image = plt.imread(sample["path"])
-        if image.dtype != np.uint8:
-            image = (image * 255).astype(np.uint8)
+        image = Image.open(sample["path"]).convert("RGB")
 
-        pil_image = transforms.functional.to_pil_image(image)
         if self.transform is not None:
-            image_tensor = self.transform(pil_image)
+            image_tensor = self.transform(image)
         else:
-            image_tensor = transforms.ToTensor()(pil_image)
+            image_tensor = transforms.ToTensor()(image)
 
         label = sample["label"]
+
+        if self.return_paths:
+            return image_tensor, label, sample["path"]
+
         return image_tensor, label
+
 
 #Resize to fit Resnet, 224x224 and normalize using the mean and std of the pretrained ResNet-18 weights, transform to Tensor format
 def build_transforms():
@@ -135,9 +166,12 @@ def build_transforms():
 
     train_transform = transforms.Compose(
         [
-            transforms.Resize((224, 224)),
+            transforms.RandomResizedCrop(224, scale=(0.75, 1.0)),
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.03),
             transforms.ToTensor(),
             transforms.Normalize(mean=mean, std=std),
+            transforms.RandomErasing(p=0.2, scale=(0.02, 0.12), ratio=(0.3, 3.3), value="random"),
         ]
     )
 
@@ -151,6 +185,7 @@ def build_transforms():
 
     return train_transform, eval_transform
 
+
 #Load Resnet18 with pretrained weights and modify final layer for 7 classes
 def build_model(num_classes: int):
     weights = ResNet18_Weights.DEFAULT
@@ -159,9 +194,11 @@ def build_model(num_classes: int):
     model.fc = nn.Linear(in_features, num_classes) #replace the last fully connected layer with a new one for 7 classes
     return model
 
+
 #Count trainable parameters in the model 
 def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
 
 #Count FLOPs and MACs
 def estimate_flops():
@@ -185,6 +222,7 @@ def estimate_flops():
         }
     except Exception:
         return None
+
 
 #One full pass through either training or validation
 def run_one_epoch(model, loader, criterion, optimizer, device, train: bool, epoch: int = 0, total_epochs: int = 0):
@@ -229,13 +267,15 @@ def run_one_epoch(model, loader, criterion, optimizer, device, train: bool, epoc
 
     return epoch_loss, epoch_acc
 
+
 #Save the manifest in json
-def save_manifest(output_dir: Path, train_samples, val_samples, test_samples, class_names, args):
+def save_manifest(output_dir: Path, train_samples, val_samples, test_samples, unseen_holdout_samples, class_names, args):
     manifest = {
         "class_names": class_names,
         "train_samples": train_samples,
         "val_samples": val_samples,
         "test_samples": test_samples,
+        "unseen_holdout_samples": unseen_holdout_samples,
         "settings": {
             "test_size": args.test_size,
             "val_size": args.val_size,
@@ -252,6 +292,7 @@ def save_manifest(output_dir: Path, train_samples, val_samples, test_samples, cl
 
     with open(output_dir / "splits.json", "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
+
 
 #plot of train and validation loss and accuracy curves over epochs
 def plot_training_curves(history, output_dir: Path):
@@ -279,6 +320,88 @@ def plot_training_curves(history, output_dir: Path):
     plt.savefig(output_dir / "accuracy_curve.png", dpi=200)
     plt.close()
 
+#Added Badlands biome as an unseen holdout test to evaluate how the model performs on completely new data that it has never seen during training or validation. 
+#This function runs inference on the unseen holdout samples, collects the predicted class probabilities, and computes various metrics about the confidence of the predictions. ¨
+#It also plots a histogram of the maximum softmax confidence scores for the unseen holdout samples.
+def evaluate_unseen_holdout(model, samples, transform, class_names, device, batch_size: int, num_workers: int):
+    if not samples:
+        return None
+
+    dataset = BiomeDataset(samples, transform=transform, return_paths=True)
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+    model.eval()
+    confidences = []
+    predictions = []
+    paths = []
+
+    with torch.no_grad():
+        for images, _, batch_paths in loader:
+            images = images.to(device)
+            outputs = model(images)
+            probs = torch.softmax(outputs, dim=1)
+            max_conf, preds = probs.max(dim=1)
+
+            confidences.extend(max_conf.cpu().numpy().tolist())
+            predictions.extend(preds.cpu().numpy().tolist())
+            paths.extend(list(batch_paths))
+
+    pred_names = [class_names[p] for p in predictions]
+    pred_counter = Counter(pred_names)
+
+    low_conf_threshold = 0.50
+    high_conf_threshold = 0.90
+
+    low_conf_count = sum(c < low_conf_threshold for c in confidences)
+    high_conf_count = sum(c >= high_conf_threshold for c in confidences)
+
+    top_examples = sorted(
+        zip(paths, pred_names, confidences),
+        key=lambda x: x[2],
+        reverse=True,
+    )[:20]
+
+    plot_unseen_holdout_confidence(confidences, output_dir=None)
+    return {
+        "num_samples": len(samples),
+        "mean_max_confidence": float(np.mean(confidences)),
+        "median_max_confidence": float(np.median(confidences)),
+        "min_max_confidence": float(np.min(confidences)),
+        "max_max_confidence": float(np.max(confidences)),
+        "low_confidence_fraction_below_0_50": float(low_conf_count / len(confidences)),
+        "high_confidence_fraction_above_0_90": float(high_conf_count / len(confidences)),
+        "predicted_class_distribution": dict(pred_counter),
+        "top_confident_predictions": [
+            {
+                "path": path,
+                "predicted_class": pred_name,
+                "confidence": float(conf),
+            }
+            for path, pred_name, conf in top_examples
+        ],
+    }
+
+
+def plot_unseen_holdout_confidence(confidences, output_dir: Path | None):
+    if output_dir is None or not confidences:
+        return
+
+    plt.figure(figsize=(8, 5))
+    plt.hist(confidences, bins=20, edgecolor="black")
+    plt.xlabel("Maximum softmax confidence")
+    plt.ylabel("Number of images")
+    plt.title("Unseen holdout confidence distribution")
+    plt.tight_layout()
+    plt.savefig(output_dir / "badlands_confidence_histogram.png", dpi=200)
+    plt.close()
+
+
 #main argparser
 def main():
     parser = argparse.ArgumentParser()
@@ -305,13 +428,25 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     print("Gathering samples...")
-    samples, class_names, _ = gather_samples(data_dir)
+    samples, class_names, _, unseen_holdout_samples = gather_samples(data_dir)
     train_samples, val_samples, test_samples = split_data(
         samples=samples,
         test_size=args.test_size,
         val_size=args.val_size,
         seed=args.seed,
     )
+
+    #Check for path overlap
+    train_paths = {s["path"] for s in train_samples}
+    val_paths = {s["path"] for s in val_samples}
+    test_paths = {s["path"] for s in test_samples}
+
+    if train_paths & val_paths:
+        raise RuntimeError("Overlap detected between training and validation samples.")
+    if train_paths & test_paths:
+        raise RuntimeError("Overlap detected between training and test samples.")
+    if val_paths & test_paths:
+        raise RuntimeError("Overlap detected between validation and test samples.")
 
     print("Building datasets...")
     train_transform, eval_transform = build_transforms()
@@ -337,11 +472,10 @@ def main():
 
     print("Building model...")
     model = build_model(num_classes=len(class_names)).to(device)
-    criterion = nn.CrossEntropyLoss()
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
 
-    
     history = {
         "train_loss": [],
         "val_loss": [],
@@ -418,8 +552,29 @@ def main():
         output_dir / "last_model.pt",
     )
 
-    save_manifest(output_dir, train_samples, val_samples, test_samples, class_names, args)
+    best_checkpoint = torch.load(output_dir / "best_model.pt", map_location=device)
+    model.load_state_dict(best_checkpoint["model_state_dict"])
+
+    save_manifest(output_dir, train_samples, val_samples, test_samples, unseen_holdout_samples, class_names, args)
     plot_training_curves(history, output_dir)
+
+    unseen_holdout_metrics = evaluate_unseen_holdout(
+        model=model,
+        samples=unseen_holdout_samples,
+        transform=eval_transform,
+        class_names=class_names,
+        device=device,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+    )
+
+    if unseen_holdout_metrics is not None:
+        plot_unseen_holdout_confidence(
+            confidences=[
+                item["confidence"] for item in unseen_holdout_metrics["top_confident_predictions"]
+            ],
+            output_dir=output_dir,
+        )
 
     metrics = {
         "best_epoch": best_epoch,
@@ -435,7 +590,11 @@ def main():
         "class_distribution_val": dict(Counter([s["class_name"] for s in val_samples])),
         "class_distribution_test": dict(Counter([s["class_name"] for s in test_samples])),
         "trainable_parameters": count_parameters(model),
+        "num_unseen_holdout_samples": len(unseen_holdout_samples),
     }
+
+    if unseen_holdout_metrics is not None:
+        metrics["unseen_holdout_badlands"] = unseen_holdout_metrics
 
     flops_info = estimate_flops()
     if flops_info is not None:
